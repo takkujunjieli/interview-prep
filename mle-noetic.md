@@ -16,7 +16,8 @@ two-repo split, then pivot into a story.
 > Noetic is building a Chinese AI-native fiction platform — you read interactive
 > adult novels the AI generates and personalizes on the fly, with no prompt-writing:
 > you just tap tags and choices and the next scene streams out. I built it 0→1 — a
-> FastAPI backend, a web PWA, and the generation engine at its core. And because
+> Spring Boot backend, and a web PWA built with React, TypeScript, Vite,
+> `vite-plugin-pwa`, and Workbox, with the generation engine at its core. And because
 > generation *is* the product, I split "which model runs it" into its own
 > model-evaluation-and-serving system, so we can move off third-party APIs onto a
 > self-hosted, uncensored, Chinese-capable model. So there are two halves: the
@@ -84,6 +85,13 @@ two-repo split, then pivot into a story.
 - *"How would you measure the latency win?"* →
   > TTFT — time to the first content token — and end-to-end P50/P95, before and after merging the calls. The ~40% I'd quote is a design estimate from removing one serial round-trip, not a benchmark yet — I'd want the real numbers.
 
+- *"How would you make this reliable, maintainable, and scalable?"* →
+  > **Reliable:** Give every generation an idempotent job record and a versioned `StoryState` snapshot, so a failed step can be retried or replayed without duplicating a chapter. Make SSE resumable with a generation ID and event sequence IDs, so a dropped browser connection does not lose generated text.
+  >
+  > **Maintainable:** Keep the Blackboard schema typed and versioned, and give every agent explicit ownership of the fields it may write. Async agents receive frozen snapshots rather than mutating shared state directly.
+  >
+  > **Scalable:** Keep Spring Boot API nodes stateless; put ephemeral task/session state in Redis and durable story state in PostgreSQL. Put slow work such as illustration and memory archiving on a queue, so it can scale independently without delaying the text stream.
+
 **Guardrails (don't overclaim):**
 - Built = the merged single-call generator, SSE streaming, the switchable engines, and the model-selection pipeline. Designed / roadmap = the full Blackboard object, the async Illustrator, and the Safety + Refinement agents — say "designed," and lean on the point that they slot in *because* of the Blackboard.
 - "~40% latency" is a **mechanism + estimate** — "removes one serial round-trip," never a measured benchmark.
@@ -147,19 +155,19 @@ concrete file** — that's what makes it credible.
 ## Appendix — Résumé mapping + honesty traffic-light
 
 **Bullet 1 — "Built a personalized AI novel generation platform 0→1, designing system architecture and LLM pipelines."**
-- Platform: `your-novel` — `docs/architecture/System_Architecture.md`, `PRD`, `backend/` (auth/content/generate/health + SQLModel), `frontend/`.
+- Platform: `your-novel` — `docs/architecture/System_Architecture.md`, `PRD`, `backend/` (Spring Boot auth/content/generate/health APIs + Spring Data JPA), `frontend/` (React + TypeScript + Vite PWA, with `vite-plugin-pwa`/Workbox for the service worker and offline caching).
 - LLM pipeline: `llm-local-service` — model-selection funnel + OpenAI-compatible serving (executes `your-novel` ADR-0002 Phase 2).
 
 **Bullet 2 — "Low-latency multi-agent … Blackboard … single-call … async multimodal."**
 - Design: `your-novel/docs/decisions/ADR-0004` (Blackboard `StoryState`, agents, ~40% estimate).
-- Built: `backend/services/generation_agent.py` (`parse_agent_output`, `_OUTLINE_RE`/`_CONTENT_RE` = merged single call); `generation_simple.py` + `api/generate.py` (SSE `StreamingResponse`); `GENERATION_ENGINE=simple|agent` switch.
+- Built: `GenerationService` (merged single-call parsing); `GenerationController` + `SseEmitter` (SSE streaming); `GENERATION_ENGINE=simple|agent` switch.
 
 **Bullet 3 — "Session-aware memory … short-term … milestone-based long-term."**
 - Design: ADR-0004 `Memory Archiver` + `StoryState`; scaffold in `docs/data/Data_Model.md`.
 
 | Claim | Level |
 |---|---|
-| Platform 0→1 (FastAPI + PWA), system architecture | 🟢 Built |
+| Platform 0→1 (Spring Boot + React/TypeScript/Vite PWA), system architecture | 🟢 Built |
 | Merged single-call outline+content + SSE streaming | 🟢 Built |
 | Switchable engines (`GENERATION_ENGINE=simple\|agent`) | 🟢 Built |
 | Model-selection & evaluation pipeline | 🟢 Built (full data) |
