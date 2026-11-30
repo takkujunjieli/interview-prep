@@ -57,7 +57,8 @@ story.
 online → Core RTB · `2` = ClickHouse offline → **Projection** (training) · `4` =
 Equinix DC10 online → ContextGPT / AudienceGPT (RTL). A feature activated to both
 `1` and `2` is the same definition serving online inference and offline training —
-that's the parity mechanism.
+that's one part of the parity mechanism. Shared definitions do not by themselves
+guarantee equal values, compatible data versions, or acceptable online freshness.
 
 ---
 
@@ -69,31 +70,28 @@ that's the parity mechanism.
 > job downloads and cleans a raw vendor source and lands it as CSV or Parquet on S3;
 > a **Spark** job does the heavy transform and writes the feature table to Iceberg;
 > and the feature itself is registered in **Leo**, our feature store, so it's
-> available for both offline training and online serving. Building these, I kept
-> hitting two problems, and closing them is the part I'm proud of.
+> available for both offline training and online serving.
 >
-> The first was **skew** — a feature value coming out wrong because of a tricky type
-> transformation, or a column that didn't line up with what the definition expected.
-> Fundamentally that's a gap between the **producer layer** — the Spark job that
-> generates the values — and the **definition layer**. I closed it two ways. First,
-> I moved the definition into code: features are defined as code in a registry, one
-> single source of truth, instead of a schema loosely living in a database. Second,
-> I added a **schema-parity check** that diff-verifies the pipeline's output —
-> column names, order, types — against the registry definition before the feature
-> set is locked. So a value can't silently land in the wrong feature slot; the build
-> fails first.
+> The recurring problem was **skew** — a column didn't match its definition, a value
+> lost precision between Python and C++, or online serving was reading stale data.
+> I addressed it in three ways.
 >
-> The second problem was **reproducibility**. Researchers constantly need to re-run a
-> feature set exactly as it was, or test a slight variation — and that was hard,
-> because there was no clean way to pin down which build produced which feature set.
-> So I **versioned** each feature set with a git release tag and recorded the build
-> metadata — the exact jar and commit. Now any feature set can be traced back to its
-> build, reused, or backfilled to that same version. That turns a feature set from a
-> one-off artifact into something reproducible and safe to experiment on — which
-> matters because those same features feed Core bidding, Curation, and the GPT
-> products, so a silent change is expensive."
+> First, **features as code**: I put the definitions in a registry as one source of
+> truth, with explicit types and a shared serialization contract, so producers and
+> consumers agree on what each feature means and how it's represented.
+>
+> Second, **end-to-end schema and value parity checks**: I checked column names,
+> order, and types against the registry, then tested values through the actual
+> write path, Leo, and the C++ reader into the model input — because matching types
+> alone won't catch a value that already lost precision during conversion.
+>
+> Third, **versioned data with freshness and expiration**: I tracked data snapshots
+> and their cutoff times, validated each batch before making it available online,
+> and enforced age limits at serving time with a defined fallback for expired data.
+> An additional benefit is **reproducibility**: pinning data snapshots together with
+> the producing code and configuration lets researchers reproduce the same inputs."
 
-
+*Implementation details and examples: see Appendix — Feature consistency below.*
 
 **If they probe (say it out loud like this):**
 
@@ -111,8 +109,14 @@ that's the parity mechanism.
 - *"What is Spark, in one line?"* →
   > Spark is a distributed data-processing engine for large-scale joins and aggregations that don't fit on a single machine. In our stack it's the **feature-computation** stage — read the raw or 1-day tables, do the heavy transform, and write the feature table to Iceberg. Minimal shape: `spark.read.table(in).groupBy("cog_iid").agg(avg(...)).writeTo(out)` — e.g. rolling a per-day cog_iid table into a 3-day aggregate. It runs on EMR on EKS.
 
-- *"Is there a standard way to do that schema-parity check?"* →
-  > Yes — think of it as two levels. The strongest is **contract-first codegen**: define the schema once in a single source and generate both sides from it, so the producer's write schema and the definition's read schema can't drift by construction. We already have that primitive internally — platform-schemas, our FlatBuffers `.fbs` definitions — so that's the ideal end state. The pragmatic guard, is a **CI-time schema diff**: extract the pipeline's real output schema — column names, order, types — and assert it field-for-field against the registry definition before the feature set is locked, failing the build on any divergence. It's the same idea as golden-snapshot testing: an accidental schema change can't slip through silently.
+- *"How did you implement feature consistency across the pipeline and online serving?"* →
+  > I approached it in three parts.
+  >
+  > **1. Features as code.** I put the feature definitions in version-controlled code — names, entity keys, explicit types like `float32` versus `float64`, and feature-set ordering — and used those definitions for Leo registration and output validation. I also used shared FlatBuffers `.fbs` schemas as the serialization contract and generated the producer-side write bindings and C++ consumer-side read bindings from them. That kept the wire types and field mappings aligned across languages. The definitions and schemas were versioned, so changes were reviewable and traceable.
+  >
+  > **2. End-to-end schema and value parity checks.** In CI, I compared the pipeline's actual output schema with the registry definition — column names, order, and exact types — before locking the feature set. But matching schemas don't prove matching values, so I also checked representative fixtures through the write/publish path into Leo and back through the C++ reader, including the final model-input mapping. IDs had to match exactly; floating-point values had to match the declared precision and tolerance. Boundary cases covered large IDs, float narrowing, and missing values. That catches cases where the final type looks right but an intermediate conversion has already corrupted the value. Comparisons used the same entity, logical time, and feature version.
+  >
+  > **3. Versioned data with freshness and expiration.** I distinguished the definition/build version from the data version and tracked the data cutoff and publication time. A new data version became eligible for serving only after loading and validation completed. I defined freshness limits and expiration behavior per feature, monitored publication lag and stale reads, and made expired or missing data follow an explicit fallback contract shared with training. For historical training, the selected features had to have been available at the sample's prediction time, rather than simply using the newest data. That addressed stale or partially published data as well as structural mismatches.
 
 
 **Guardrails (don't overclaim):**
@@ -165,13 +169,6 @@ that's the parity mechanism.
 - "Days to minutes" and "100% consistency" are **structural / end-to-end framings** — lead with the before/after story, not the raw numbers.
 - Say "I consolidated the ML side onto GitOps," not "I owned all of company infra."
 
----
-
-### Telling order
-Lead with **Story 2** — it's the most fully backed by the PRs and has the crisp
-SSA-diff root-cause. Then **Story 1** for end-to-end feature pipelines. Platform/SRE
-panel → push Story 2; ML/data panel → push Story 1. Whatever the bullet, always be
-ready to **drop from the metric to one concrete PR** — that's what makes it credible.
 
 ---
 
@@ -198,3 +195,165 @@ self-heal · prune / allowEmpty · Pod vs Deployment vs Service · CRD + operato
 IRSA · ServerSideApply/Diff · App-of-Apps · AppProject / RBAC · sync-wave ordering ·
 EKS vs EMR-on-EKS · pod templates / node pinning · PVC / volumeClaimTemplates ·
 Karpenter NodePools · ArgoCD vs Argo Workflows.
+
+---
+
+### Appendix — Feature consistency: definitions, values, and freshness
+
+These are the implementation details behind Story 1's three solutions. The examples
+assume the online C++ service reads features from Leo. They explain the design;
+confirm which mechanisms were actually implemented before claiming them as shipped work.
+
+**1. Features as code — make every component use the same definition.**
+
+The problem: Spark, Leo, and C++ can each have a different idea of the same feature.
+For example, Python's built-in `float` is normally 64-bit, while C++ `float` is
+normally 32-bit. Calling both of them “float” hides a possible loss of precision.
+
+1. Write one version-controlled definition for each feature. Specify its name,
+   entity key, exact type, source column, units, time window, and missing-value rule.
+   For each feature set, specify the order expected by the model.
+2. Use that definition to generate or validate the Spark output schema, Leo
+   registration, and the C++ reader's schema. Also specify the serialization format:
+   how values are encoded when written and decoded when read.
+3. Make any conversion into the model's input type explicit. For example, storing
+   a count as `int64` and converting it to `float32` may be acceptable within an
+   agreed range. An ID used for lookup must stay exact.
+
+Example: if a ratio is defined as `float32`, use an explicit float32 representation
+in Python, Spark's corresponding type, and a 32-bit floating-point field in the
+serialization schema. The C++ reader and offline training path must follow the same
+precision rule. If it requires `float64`, preserve that precision through the path.
+
+**What this solves:** It gives producers and consumers one clear agreement to follow.
+**What it does not solve:** Putting a definition in Git does not fix code that ignores
+it. Generated FlatBuffers bindings help keep encoding and decoding consistent, but
+cannot fix a value that was already calculated or converted incorrectly.
+
+**2. End-to-end schema and value parity checks — check both the structure and the numbers.**
+
+The problem: the output can have the correct type and still contain the wrong value.
+For example, `9007199254740993` becomes `9007199254740992` if it passes through a
+binary64 float and back to an integer. The final column can still be `int64`.
+
+1. **Check the actual output schema before release.** Compare column names, exact
+   types, nullability, and required ordering with the registry. Include bit width
+   and signedness: `float32` is different from `float64`, and `uint64` from `int64`.
+   This catches structural mistakes at the producer boundary.
+2. **Send known test values through the real path.** Use the actual writer,
+   serialization format, Leo, and C++ reader. Check the final model-input vector,
+   not just the table written by Spark. Also check that the consumer supports the
+   schema/version being published.
+3. **Compare with independently known answers.** IDs must match exactly. Floats
+   should match the agreed precision and tolerance. Use ordinary values, boundary
+   values, missing values, and any special values the feature permits.
+
+```text
+Known input -> Spark/Python computation -> output table -> publication/encoding
+            -> Leo -> C++ decoding -> model-input vector
+                                         |
+                         compare with the expected values and positions
+```
+
+Useful cases to test:
+
+| Test | What it reveals |
+| --- | --- |
+| Integer ID `2**53 + 1` | An accidental integer-to-float-to-integer conversion |
+| `16777217.0` | A float64-to-float32 conversion: float32 rounds it to `16777216.0` |
+| Different recognizable values for each feature | Columns placed in the wrong model-input positions |
+| Missing values and legal extreme values | Different defaults, overflow, or unsupported values |
+
+If the agreed type is float32, that rounding is expected. If float64 must be
+preserved, it is a bug. Offline training and online inference must use compatible
+conversion rules. Likewise, interpreting a float's raw bits as an integer is not
+numeric conversion; a schema check alone may miss the resulting wrong value.
+
+Production sampling can supplement these tests. Compare offline and online values
+for the same entity, logical time, definition version, and data version. Values
+from different days are allowed to differ.
+
+**What this solves:** Schema checks catch structural mismatches; value tests catch
+bad conversions, decoding errors, and incorrect model-input assembly.
+**What it does not solve:** Tests do not prove that every production value is correct,
+or that production data is fresh. Both paths can also share the same calculation bug.
+
+**3. Versioned data with freshness and expiration — publish complete data and stop using it when it is too old.**
+
+The problem: Spark may finish today's data while Leo still serves yesterday's data.
+Loading a new batch row by row can also expose a mixture of old and new values.
+
+**Step A: Track the data version and its times.**
+
+| Field | Plain meaning |
+| --- | --- |
+| `data_version` | Which batch or snapshot this value came from |
+| `data_cutoff_time` | The time through which the input data is covered |
+| `computed_at` | When the calculation finished |
+| `published_at` | When this version became available to online readers |
+
+For example, data covering events through midnight might finish computing at 02:00
+and become available online at 02:40. At publication it is already 2h40m old under
+a cutoff-based age rule. A new write timestamp does not make old data fresh. Check
+upstream completeness too: a claimed cutoff is not proof that all inputs arrived.
+
+**Step B: Publish a complete batch before switching readers to it.**
+
+```text
+Keep serving version A
+    -> build and load version B separately
+    -> check completeness and quality
+    -> mark B ready
+    -> switch readers to B
+```
+
+This requires storage and reader support for versioned publication. Choose the
+consistency boundary that matters, such as a feature group or one entity's feature
+vector; do not assume a whole-store atomic switch is available. Version A remains
+usable only while it meets the age limit. Streaming updates need separate handling
+for late/out-of-order events and processing lag.
+
+**Step C: Define when a value expires and enforce it at read time.**
+
+For each feature, agree on three separate settings:
+
+- **Refresh cadence:** how often new data should be produced.
+- **Maximum age:** how old a value may be before the service stops using it.
+- **Fallback:** what the service uses when the value is missing or expired, such as
+  an agreed default, another feature, or a fallback model.
+
+For a feature measured by its data cutoff, the read-time check is conceptually:
+
+```text
+if request_time - data_cutoff_time <= maximum_age:
+    use the value
+else:
+    apply the agreed fallback
+```
+
+Use the appropriate age rule for the feature. Training must represent the same
+missing/expired-value behavior. A storage TTL controls when a record is deleted;
+a TTL starting at write time alone does not enforce source-data freshness.
+
+**Step D: Monitor the updates and preserve what training needs.**
+
+Monitor source delays, failed or late jobs, publication delays, active data versions,
+and missing/expired reads. Historical training should use data that was actually
+available at the historical decision time, including publication delay. Retain
+versions and availability times, or log served features for replay. A later backfill
+must not silently replace what the online system could have known at that time.
+
+An additional benefit is **reproducibility**: pinning the input/output data snapshots,
+producing code, and configuration lets researchers reproduce the same inputs. A git
+tag alone is insufficient when the source data has changed. Models should also be
+bound to compatible feature definitions when data is refreshed.
+
+**What this solves:** It prevents partially published batches from being treated as
+ready and gives the service an explicit policy for stale data.
+**What it does not solve:** It cannot make a delayed upstream feed arrive on time;
+the system still needs monitoring and a fallback when freshness requirements fail.
+
+The three checks answer different questions: **Did we agree on the definition? Did
+the correct values reach the model? Is this data version complete and recent enough?**
+Wrong joins, identity mappings, units, or time windows still need separate correctness
+tests. Agreement between online and offline does not by itself prove model quality.
