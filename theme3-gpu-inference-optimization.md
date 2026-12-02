@@ -1,12 +1,5 @@
 # 主题 3:GPU 推理优化 —— 把吞吐从 23 拉到 ~310 users/s 并干掉 OOM / Theme 3: GPU Inference Optimization — Raising Throughput from 23 to ~310 users/s and Killing OOM
 
-> 面试叙述文档 · STAR 结构 · 重点在「每个决策背后的思考与 trade-off」
-> *EN:* Interview narrative doc · STAR structure · focused on "the reasoning and trade-offs behind each decision"
-> 归属:tliu-cognitiv · 仓库:`science-ops`、`ML-ray` · 时间:2026-07-06 ~ 07-10(密集救火周)
-> *EN:* Owner: tliu-cognitiv · Repos: `science-ops`, `ML-ray` · Time: 2026-07-06 ~ 07-10 (intense firefighting week)
-> **这是整段 GPU 工作里含金量最高的部分。**
-> *EN:* **This is the highest-value part of the entire GPU body of work.**
-
 ---
 
 ## 一句话电梯陈述 / One-line elevator pitch
@@ -47,7 +40,6 @@
 ## A — Action(做了什么 + 每个决策的思考与 trade-off / What was done + reasoning & trade-offs per decision)
 
 ### 决策 3.1:开 `torch.compile(dynamic=true)` + 把 micro_batch 调小 / Decision 3.1: Enable `torch.compile(dynamic=true)` + shrink micro_batch
-**PR:** [science-ops#219](https://github.com/cognitiv/science-ops/pull/219)
 
 - **发现**:线上服务在跑 **eager**(`/metadata: compile_enabled: false`),而设定预期的 benchmark 是 **compiled** ——这是 23 vs ~310 差距的一大块。
   *EN:* **Finding**: the live service was running **eager** (`/metadata: compile_enabled: false`), while the expectation-setting benchmark was **compiled** — a big chunk of the 23 vs ~310 gap.
@@ -68,30 +60,28 @@
     *EN:* **Verdict**: first capture the biggest, most certain win — "aligning with the benchmark config."
 
 ### 决策 3.2:证伪式 root-cause 干掉 crash loop(最能体现深度) / Decision 3.2: Falsification-style root-causing to kill the crash loop (best shows depth)
-**PR:** [science-ops#220](https://github.com/cognitiv/science-ops/pull/220)(gcc)→ [#222](https://github.com/cognitiv/science-ops/pull/222)(临时关 compile 恢复服务)→ [#223](https://github.com/cognitiv/science-ops/pull/223)(真因)
 
-- **过程(关键在于没有乱猜)**:
-  *EN:* **Process (the key is he didn't guess blindly)**:
-  1. build-14 崩,第一层是 `torch.compile` 需要**运行时 C 编译器**,镜像缺 gcc([#220](https://github.com/cognitiv/science-ops/pull/220))——修了但没完全好。
-     *EN:* build-14 crashed; the first layer was that `torch.compile` needs a **runtime C compiler** and the image lacked gcc ([#220](https://github.com/cognitiv/science-ops/pull/220)) — fixed, but not fully resolved.
-  2. 服务还在崩,一度怀疑是 compile,[#222](https://github.com/cognitiv/science-ops/pull/222) **临时关掉 compile 先恢复服务**。
-     *EN:* The service still crashed; compile was briefly suspected, and [#222](https://github.com/cognitiv/science-ops/pull/222) **temporarily disabled compile to restore service first**.
-  3. 但他没停在这——在 debug pod 上做**对照实验**证明:`dynamic=False` 和 `dynamic=True` 崩得一样,**连 eager 也崩**。→ 结论:**不是 compile 的锅**。
-     *EN:* But he didn't stop there — on a debug pod he ran a **controlled experiment** proving `dynamic=False` and `dynamic=True` crash identically, **and eager crashes too**. → Conclusion: **not compile's fault**.
-  4. 真因([#223](https://github.com/cognitiv/science-ops/pull/223)):`_warmup_batch` 造的 dummy 是 64×4096 ≈ 8.7 万个 3-token URL group;v1 encoder 对每个 URL group 跑 **varlen flash attention**,而 `_flash_attention_forward` 把序列数放进一个 **CUDA grid 维度,上限 65535**——超了就崩。
-     *EN:* Root cause ([#223](https://github.com/cognitiv/science-ops/pull/223)): the dummy built by `_warmup_batch` is 64×4096 ≈ 87k 3-token URL groups; the v1 encoder runs **varlen flash attention** per URL group, and `_flash_attention_forward` places the sequence count in a **CUDA grid dimension capped at 65535** — exceed it and it crashes.
+- **排查过程**:
+  *EN:* **Investigation process**:
+  1. build-14 崩,第一层是 `torch.compile` 需要**运行时 C 编译器**,镜像缺 gcc——修了但没完全好。
+     *EN:* build-14 crashed; the first layer was that `torch.compile` needs a **runtime C compiler** and the image lacked gcc — fixed, but not fully resolved.
+  2. 服务还在崩,一度怀疑是 compile,**临时关掉 compile 先恢复服务**。
+     *EN:* The service still crashed; compile was briefly suspected, so **compile was temporarily disabled to restore service first**.
+  3. 随后在 debug pod 上做**对照实验**证明:`dynamic=False` 和 `dynamic=True` 崩得一样,**连 eager 也崩**。→ 结论:**不是 compile 的锅**。
+     *EN:* Next, a debug pod was used to run a **controlled experiment** proving `dynamic=False` and `dynamic=True` crash identically, **and eager crashes too**. → Conclusion: **not compile's fault**.
+  4. 真因:`_warmup_batch` 造的 dummy 是 64×4096 ≈ 8.7 万个 3-token URL group;v1 encoder 对每个 URL group 跑 **varlen flash attention**,而 `_flash_attention_forward` 把序列数放进一个 **CUDA grid 维度,上限 65535**——超了就崩。
+     *EN:* Root cause: the dummy built by `_warmup_batch` is 64×4096 ≈ 87k 3-token URL groups; the v1 encoder runs **varlen flash attention** per URL group, and `_flash_attention_forward` places the sequence count in a **CUDA grid dimension capped at 65535** — exceed it and it crashes.
 - **选择**:warmup batch **64 → 32**,`torch.compile` **保留**。
   *EN:* **Choice**: warmup batch **64 → 32**, `torch.compile` **kept**.
 - **Trade-off**:
   - ✅ 一行改动解决;不用牺牲 compile 带来的吞吐。
     *EN:* ✅ A one-line fix; no need to sacrifice the throughput compile brings.
-  - ❌ (#222 的临时关 compile)牺牲了性能换即时恢复服务——但这是**对的顺序**:先止血、再找真因、再无损修复。
-    *EN:* ❌ (#222's temporary compile disable) sacrificed performance for immediate service restoration — but this is the **right order**: stop the bleeding first, then find the true cause, then apply a lossless fix.
+  - ❌ 临时关闭 compile 牺牲了性能换即时恢复服务——但这是**对的顺序**:先止血、再找真因、再无损修复。
+    *EN:* ❌ Temporarily disabling compile sacrificed performance for immediate service restoration — but this is the **right order**: stop the bleeding first, then find the true cause, then apply a lossless fix.
   - **判断**:体现"证伪式调试"——通过对照实验排除嫌疑(gcc/compile/eager),定位到 CUDA 硬限制这个真根因。
     *EN:* **Verdict**: demonstrates "falsification-style debugging" — ruling out suspects via controlled experiments (gcc/compile/eager) to pinpoint the true root cause, a CUDA hard limit.
 
 ### 决策 3.3:显存 OOM 墙 → `expandable_segments` / Decision 3.3: GPU memory OOM wall → `expandable_segments`
-**PR:** [science-ops#233](https://github.com/cognitiv/science-ops/pull/233)
 
 - **测量到的现象**:首次满速压测(84.3 users/s = 1.76× build-15)在 170s 撞 OOM 墙:
   *EN:* **Measured symptoms**: the first full-rate load test (84.3 users/s = 1.76× build-15) hit the OOM wall at 170s:
@@ -114,7 +104,6 @@
     *EN:* **Verdict**: matching "the data characteristic (shapes don't repeat)" to "allocator behavior" is the insight behind this fix.
 
 ### 决策 3.4:warmup 做对(治 dynamic compile 重编译) / Decision 3.4: Warmup done right (curing dynamic-compile recompilation)
-**PR:** [ML-ray#27](https://github.com/cognitiv/ML-ray/pull/27)
 
 - **问题**:`URLHistoryEncoder` 的 whole_url 压缩器 gather 的 token-group 数是**数据依赖**的,`dynamic=False` 下每个 batch 都重编译(实测 42 次重编译)。
   *EN:* **Problem**: the number of token-groups gathered by `URLHistoryEncoder`'s whole_url compressor is **data-dependent**, so under `dynamic=False` every batch recompiles (measured: 42 recompilations).
@@ -124,7 +113,6 @@
   *EN:* **Trade-off**: ✅ lets real traffic hit the compiled graph, avoiding online recompilation stalls; ❌ an extra warmup period at service startup (acceptable, one-time).
 
 ### 决策 3.5:别忘了 CPU 侧 —— lazy tokenize(33× 提速) / Decision 3.5: Don't forget the CPU side — lazy tokenize (33× speedup)
-**PR:** [ML-ray#31](https://github.com/cognitiv/ML-ray/pull/31) / [science-ops#232](https://github.com/cognitiv/science-ops/pull/232)
 
 - **洞察**:GPU 优化做得再好,如果 CPU 侧的 tokenize/packing 成了瓶颈,GPU 就在空转烧钱。实测 **tokenize 占请求时间的 38%**。
   *EN:* **Insight**: no matter how good the GPU optimization, if CPU-side tokenize/packing becomes the bottleneck, the GPU idles and burns money. Measured: **tokenize was 38% of request time**.
@@ -154,19 +142,19 @@
 
 ---
 
-## 决策哲学小结 / Decision philosophy
+## 决策总结 / Decision Summary
 
 > 主题 3 的主线是 **"测量 → 证伪 → 对上数据特性 → 无损修复"**:吞吐差距先归因到可测的配置差(compile off);崩溃靠对照实验排除嫌疑找真因(CUDA grid);OOM 靠把"shape 从不重复"这个数据特性和 allocator 行为对上号;还不忘 CPU 侧的端到端视角。**每个修复都小(常常一个 env var / 一行),但背后是精确的根因定位**——这正是 ML-systems 工程师区别于"调参侠"的地方。
 > *EN:* The thread of Theme 3 is **"measure → falsify → match the data characteristic → lossless fix"**: the throughput gap is first attributed to a measurable config difference (compile off); crashes are root-caused by ruling out suspects via controlled experiments (CUDA grid); OOM is solved by matching the "shapes never repeat" data characteristic to allocator behavior; and the end-to-end CPU-side view isn't forgotten. **Every fix is small (often one env var / one line), but backed by precise root-cause localization** — exactly what separates an ML-systems engineer from a "knob-twiddler."
 
 ---
 
-## 可能的追问 & 防守要点 / Likely follow-ups & defense points
+## 复盘问题与决策依据 / Retrospective Questions & Decision Rationale
 
-| 追问 / Follow-up | 防守要点 / Defense point |
+| 复盘问题 / Question | 决策依据 / Rationale |
 |---|---|
 | "23→310 具体哪来的?" / "Where exactly does 23→310 come from?" | 主要是线上在跑 eager 而 benchmark 是 compiled;开 dynamic compile + 合适 micro_batch 对齐,是最大一块。可诚实说这是"对齐已知最优配置",非全新发明。 / Mainly the live service was eager while the benchmark was compiled; enabling dynamic compile + appropriate micro_batch to align is the biggest piece. Honestly, this is "aligning to a known-best config," not a brand-new invention. |
-| "为什么一度关掉 compile 又开回来?" / "Why disable compile then re-enable it?" | 止血优先:先关 compile 恢复服务([#222](https://github.com/cognitiv/science-ops/pull/222)),再用对照实验证明 eager 也崩、真因是 CUDA grid,于是无损修复([#223](https://github.com/cognitiv/science-ops/pull/223))、compile 保留。 / Stop the bleeding first: disable compile to restore service ([#222](https://github.com/cognitiv/science-ops/pull/222)), then use controlled experiments to show eager also crashes and the true cause is the CUDA grid, then apply a lossless fix ([#223](https://github.com/cognitiv/science-ops/pull/223)) and keep compile. |
+| "为什么一度关掉 compile 又开回来?" / "Why disable compile then re-enable it?" | 止血优先:先关 compile 恢复服务,再用对照实验证明 eager 也崩、真因是 CUDA grid,于是无损修复、compile 保留。 / Stop the bleeding first: disable compile to restore service, then use controlled experiments to show eager also crashes and the true cause is the CUDA grid, then apply a lossless fix and keep compile. |
 | "expandable_segments 有副作用吗?" / "Does expandable_segments have side effects?" | 有轻微管理开销,但对"shape 从不重复导致段无法复用"这个根因是最对症的解;远小于 OOM 崩的代价。 / Slight management overhead, but it's the most targeted cure for the root cause "shapes never repeat so segments can't be reused"; far less than the cost of OOM crashes. |
 | "怎么保证优化没改变 embedding?" / "How do you guarantee the optimization didn't change the embedding?" | lazy tokenize 有 byte-identical 验证;micro_batch/compile 只影响吞吐不改数值。 / lazy tokenize has byte-identical verification; micro_batch/compile only affect throughput, not values. |
 | "micro_batch 为什么是 64 不是更大?" / "Why is micro_batch 64 and not larger?" | VRAM 曲线:4096×64≈23.5GB/48GB;256 行≈94GB 必 OOM;64 在实测最优区间且留安全余量。 / VRAM curve: 4096×64≈23.5GB/48GB; 256 rows≈94GB guaranteed OOM; 64 is in the measured optimal range with a safety margin. |

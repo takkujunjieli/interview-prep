@@ -1,9 +1,5 @@
 # 主题 4:GPU 基准测试与可观测性 —— 给一类新贵资源装上仪表盘 / Theme 4: GPU Benchmarking & Observability — Instrumenting a New, Expensive Resource Class
 
-> 面试叙述文档 · STAR 结构 · 重点在「每个决策背后的思考与 trade-off」
-> *EN:* Interview narrative doc · STAR structure · focused on "the reasoning and trade-offs behind each decision"
-> 归属:tliu-cognitiv · 仓库:`ML-ray`、`science-ops` · 时间:2026-06-10(gpu-bench 最早)~ 08-13(DCGM)
-> *EN:* Owner: tliu-cognitiv · Repos: `ML-ray`, `science-ops` · Time: 2026-06-10 (gpu-bench earliest) ~ 08-13 (DCGM)
 > **被低估的"隐形功臣"——主题 3 的优化全靠它提供的度量。**
 > *EN:* **The underrated "invisible hero" — Theme 3's optimizations rely entirely on the measurements it provides.**
 
@@ -45,14 +41,13 @@
 ## A — Action(做了什么 + 每个决策的思考与 trade-off / What was done + reasoning & trade-offs per decision)
 
 ### 决策 4.1:先造 `gpu-bench`,而且在服务存在之前(核心方法论) / Decision 4.1: Build `gpu-bench` first, before the service even exists (core methodology)
-**PR:** [ML-ray#14](https://github.com/cognitiv/ML-ray/pull/14)(2026-06-10,基准镜像)、[science-ops#190](https://github.com/cognitiv/science-ops/pull/190)/[#181](https://github.com/cognitiv/science-ops/pull/181)(Argo 编排)
 
 - **选择**:在 embedding 服务还没上线前(06-10),就先做一个**模型无关的单卡推理基准** `gpu-bench`,打成 Docker 镜像。
   *EN:* **Choice**: before the embedding service went live (06-10), first build a **model-agnostic single-GPU inference benchmark** `gpu-bench`, packaged as a Docker image.
 - **它测什么**:吞吐、warmup / time-to-servable、**CPU-vs-GPU 时间拆分**、per-slice 遥测、parity。每个 `(bucket L × batch b)` 跑 `k` 次冷启动 trial,**用真实 URL 重组**成长度 ≈ L 的用户(保留数据依赖的 URL gather),warmup 与推理**不相交**,并**清空 Inductor 缓存**做真正的冷 `torch.compile`(`inference_mode`)。
   *EN:* **What it measures**: throughput, warmup / time-to-servable, **CPU-vs-GPU time split**, per-slice telemetry, parity. For each `(bucket L × batch b)` it runs `k` cold-start trials, **recombining real URLs** into users of length ≈ L (preserving the data-dependent URL gather), keeps warmup and inference **disjoint**, and **wipes the Inductor cache** for a truly cold `torch.compile` (`inference_mode`).
-- **Argo 编排**([#190](https://github.com/cognitiv/science-ops/pull/190)):跑在 GPU NodePool 上,**pin `.xlarge`** 让 CPU 核数恒定、GPU 成为唯一变量;GPU 型号用 `instance_family` 参数选(`g4dn`=T4 / `g6`=L4 / `g6e`=L40S);整个 run-config 用 `config_json` 参数经 raw artifact 写进 `/plans/plan.json`——**换 plan 不用重构镜像**。
-  *EN:* **Argo orchestration** ([#190](https://github.com/cognitiv/science-ops/pull/190)): runs on the GPU NodePool, **pins `.xlarge`** to hold CPU core count constant and make GPU the only variable; the GPU model is chosen via the `instance_family` parameter (`g4dn`=T4 / `g6`=L4 / `g6e`=L40S); the whole run-config is written to `/plans/plan.json` via a raw artifact through the `config_json` parameter — **changing the plan requires no image rebuild**.
+- **Argo 编排**:跑在 GPU NodePool 上,**pin `.xlarge`** 让 CPU 核数恒定、GPU 成为唯一变量;GPU 型号用 `instance_family` 参数选(`g4dn`=T4 / `g6`=L4 / `g6e`=L40S);整个 run-config 用 `config_json` 参数经 raw artifact 写进 `/plans/plan.json`——**换 plan 不用重构镜像**。
+  *EN:* **Argo orchestration**: runs on the GPU NodePool, **pins `.xlarge`** to hold CPU core count constant and make GPU the only variable; the GPU model is chosen via the `instance_family` parameter (`g4dn`=T4 / `g6`=L4 / `g6e`=L40S); the whole run-config is written to `/plans/plan.json` via a raw artifact through the `config_json` parameter — **changing the plan requires no image rebuild**.
 - **思考**:"先建度量尺、再照着优化" 是整段工作的方法论基石。而且刻意用**真实 URL** 而非合成数据,是因为模型对**数据依赖的历史长度**极敏感(见主题 3),合成数据测不出真实行为。
   *EN:* **Reasoning**: "build the measuring ruler first, then optimize against it" is the methodological cornerstone of the whole work. And deliberately using **real URLs** rather than synthetic data, because the model is extremely sensitive to **data-dependent history length** (see Theme 3); synthetic data can't measure the real behavior.
 - **Trade-off**:
@@ -62,11 +57,10 @@
     *EN:* ✅ Pinning `.xlarge` controls the variable, making cross-card comparison fair.
   - ❌ 在服务产出价值之前先投入造工具,短期看"没交付"。
     *EN:* ❌ Investing in tooling before the service delivers value looks like "no delivery" in the short term.
-  - **判断**:**measure before optimize**——没有这把尺,主题 3 就是瞎调。这是它含金量的来源。
-    *EN:* **Verdict**: **measure before optimize** — without this ruler, Theme 3 is blind tuning. This is the source of its value.
+  - **判断**:**measure before optimize**——没有这把尺,主题 3 就是瞎调。它为后续优化提供了可重复的基线。
+    *EN:* **Verdict**: **measure before optimize** — without this ruler, Theme 3 is blind tuning. It provides a reproducible baseline for subsequent optimization.
 
 ### 决策 4.2:`serve-bench` —— 端到端闭环压测 / Decision 4.2: `serve-bench` — end-to-end closed-loop load test
-**PR:** [ML-ray#32](https://github.com/cognitiv/ML-ray/pull/32)
 
 - **选择**:再做一个**服务级**闭环压测客户端,打真实 endpoint(`{"input": [[urls...]]}` 契约),用**真实 user-urls parquet shard** 驱动。
   *EN:* **Choice**: build another **service-level** closed-loop load-test client hitting the real endpoint (`{"input": [[urls...]]}` contract), driven by a **real user-urls parquet shard**.
@@ -78,7 +72,6 @@
   *EN:* **Trade-off**: ✅ end-to-end real numbers (Theme 3's 84.3 users/s full-rate test came from it); ❌ another tool to maintain, but it covers the service layer gpu-bench can't measure.
 
 ### 决策 4.3:应用级请求指标(带契约测试) / Decision 4.3: Application-level request metrics (with a contract test)
-**PR:** [ML-ray#31](https://github.com/cognitiv/ML-ray/pull/31)(指标契约)、[science-ops#234](https://github.com/cognitiv/science-ops/pull/234)(统一 tag)、[#232](https://github.com/cognitiv/science-ops/pull/232)
 
 - **选择**:请求级应用指标经 Ray 的 per-node Prometheus 端点(`:8080/metrics`)导出为 `ray_audience_embedding_*`,由 Datadog `ray` check 采集;并给三类 pod 打**统一 service/env/pod tag** 支撑仪表盘按维度过滤。
   *EN:* **Choice**: per-request application metrics are exported as `ray_audience_embedding_*` via Ray's per-node Prometheus endpoint (`:8080/metrics`), collected by the Datadog `ray` check; and all three pod types get **unified service/env/pod tags** to support dashboard filtering by dimension.
@@ -88,7 +81,6 @@
   *EN:* **Trade-off**: ✅ dashboard dimensions are stable and sliceable by service/env/pod; ❌ the contract test is a maintenance burden, but buys observability-surface stability.
 
 ### 决策 4.4:DCGM PROF 硬件指标 —— 但做成可开关 / Decision 4.4: DCGM PROF hardware metrics — but made toggleable
-**PR:** [science-ops#274](https://github.com/cognitiv/science-ops/pull/274)
 
 - **选择**:启用 **dcgm-exporter**,采集 GPU-Util 答不了的 **PROF 指标**:`sm_active`、`sm_occupancy`、`pipe.tensor_active`、`dram.active`——这些才能回答 SM 饱和度 / 显存带宽 / tensor core 是否喂饱。
   *EN:* **Choice**: enable **dcgm-exporter** to collect **PROF metrics** GPU-Util can't answer: `sm_active`, `sm_occupancy`, `pipe.tensor_active`, `dram.active` — these can answer SM saturation / memory bandwidth / whether tensor cores are fed.
@@ -117,16 +109,16 @@
 
 ---
 
-## 决策哲学小结 / Decision philosophy
+## 决策总结 / Decision Summary
 
 > 主题 4 的主线是 **"先量后调,且量得对、量得省"**:gpu-bench 在服务之前就造好(measure before optimize)、用真实 URL 而非合成数据(对上模型的数据敏感性)、单卡与端到端两层互补、硬件深度指标做成按需开关(观测贵资源也要省)。它表面是"辅助工作",实则是主题 3 一切优化的**前提和裁判**——没有它,那些漂亮的吞吐数字无从谈起,也无法取信。
 > *EN:* The thread of Theme 4 is **"measure before tuning, and measure correctly and cheaply"**: gpu-bench built before the service (measure before optimize), using real URLs not synthetic data (matching the model's data sensitivity), single-GPU and end-to-end layers complementing each other, deep hardware metrics made on-demand toggles (observing an expensive resource must also be frugal). It looks like "supporting work," but is actually the **prerequisite and referee** for all of Theme 3's optimizations — without it, those nice throughput numbers couldn't exist, nor be trusted.
 
 ---
 
-## 可能的追问 & 防守要点 / Likely follow-ups & defense points
+## 复盘问题与决策依据 / Retrospective Questions & Decision Rationale
 
-| 追问 / Follow-up | 防守要点 / Defense point |
+| 复盘问题 / Question | 决策依据 / Rationale |
 |---|---|
 | "为什么在服务之前就做 benchmark?" / "Why build the benchmark before the service?" | measure before optimize:先有可信的尺,主题 3 的优化才有靶子和验证;否则是瞎调。gpu-bench 06-10 就存在,早于服务。 / measure before optimize: with a trustworthy ruler first, Theme 3's optimizations have a target and verification; otherwise it's blind tuning. gpu-bench existed on 06-10, before the service. |
 | "gpu-bench 和 serve-bench 有啥区别?" / "What's the difference between gpu-bench and serve-bench?" | gpu-bench 测单卡模型级吞吐(控制变量、选型用);serve-bench 测端到端服务链(含 ingress/队列/调度)。互补,用来判断瓶颈在模型还是服务栈。 / gpu-bench measures single-GPU model-level throughput (controlled variables, for instance selection); serve-bench measures the end-to-end service chain (incl. ingress/queue/scheduling). Complementary, used to judge whether the bottleneck is in the model or the service stack. |

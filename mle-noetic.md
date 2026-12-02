@@ -165,15 +165,3 @@ concrete file** — that's what makes it credible.
 **Bullet 3 — "Session-aware memory … short-term … milestone-based long-term."**
 - Design: ADR-0004 `Memory Archiver` + `StoryState`; scaffold in `docs/data/Data_Model.md`.
 
-| Claim | Level |
-|---|---|
-| Platform 0→1 (Spring Boot + React/TypeScript/Vite PWA), system architecture | 🟢 Built |
-| Merged single-call outline+content + SSE streaming | 🟢 Built |
-| Switchable engines (`GENERATION_ENGINE=simple\|agent`) | 🟢 Built |
-| Model-selection & evaluation pipeline | 🟢 Built (full data) |
-| YAML safety policy service | 🟢 Built |
-| Full Blackboard `StoryState` object | 🟡 Designed / partial |
-| Async Illustrator · Memory Archiver · Safety + Refinement agents | 🟡 Designed (ADR-0004 roadmap) |
-| "~40% latency reduction" | 🟠 Estimate, not benchmarked |
-
-**Golden phrasing:** "I architected the system and implemented the latency-critical path; the async multimodal and long-term-memory agents are the next build steps per our ADR."
